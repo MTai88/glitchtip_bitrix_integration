@@ -1,0 +1,130 @@
+# =============================================================================
+# GlitchTip + webhook-receiver
+# -----------------------------------------------------------------------------
+# Поднимает self-hosted GlitchTip (приёмник ошибок) + легковесный PHP webhook,
+# который принимает алерты от GlitchTip и форвардит их в Telegram.
+# =============================================================================
+#
+# Использование:
+#   cp .env.example .env  и заполнить
+#   docker compose up -d
+#   открыть http://localhost:8000 — зарегистрировать admin-юзера
+#   создать проект, скопировать DSN
+#   в .env проекта Bitrix прописать SENTRY_DSN и применить setup.sh
+# =============================================================================
+#
+# Image registry notes (на случай, если docker.io лежит):
+#   - GlitchTip скачиваем с quay.io/glitchtip/glitchtip (там же latest)
+#   - postgres/redis — через mirror.gcr.io/library/*
+#   Это костыли, но они стабильнее, чем docker.io/library в моменте
+# =============================================================================
+
+name: glitchtip-stack
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — хранилище для GlitchTip
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: mirror.gcr.io/library/postgres:16-alpine
+    container_name: glitchtip-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-glitchtip}
+      POSTGRES_USER: ${POSTGRES_USER:-glitchtip}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-glitchtip} -d ${POSTGRES_DB:-glitchtip}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - glitchtip-net
+
+  # ---------------------------------------------------------------------------
+  # Redis — брокер для Celery
+  # ---------------------------------------------------------------------------
+  redis:
+    image: mirror.gcr.io/library/redis:7-alpine
+    container_name: glitchtip-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - glitchtip-net
+
+  # ---------------------------------------------------------------------------
+  # GlitchTip — all-in-one: web + worker + beat
+  # (использует bin/start-all-in-one.sh, доступен с GlitchTip 5.2+)
+  # ---------------------------------------------------------------------------
+  glitchtip:
+    image: quay.io/glitchtip/glitchtip:${GLITCHTIP_VERSION:-6.2.0}
+    container_name: glitchtip
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["./bin/run-all-in-one.sh"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-glitchtip}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-glitchtip}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
+      PORT: 8000
+      GLITCHTIP_DOMAIN: ${GLITCHTIP_DOMAIN:-http://localhost:8000}
+      ALLOWED_HOSTS: "*"
+      EMAIL_URL: ${EMAIL_URL:-}
+      ENABLE_USER_REGISTRATION: ${ENABLE_USER_REGISTRATION:-true}
+      # Нативные плагины (по умолчанию пусто, используем webhook-прокси)
+      SENTRY_PLUGINS: ${SENTRY_PLUGINS:-}
+      # GlitchTip шлёт webhook'и на этот URL изнутри docker-сети
+      GLITCHTIP_WEBHOOK_BASE_URL: ${GLITCHTIP_WEBHOOK_BASE_URL:-http://webhook-receiver:8080}
+    ports:
+      - "${GLITCHTIP_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8000/health/"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - glitchtip-net
+
+  # ---------------------------------------------------------------------------
+  # Webhook-приёмник — проксирует алерты GlitchTip в Telegram
+  # ---------------------------------------------------------------------------
+  webhook-receiver:
+    build:
+      context: ./webhook
+      dockerfile: Dockerfile
+    container_name: glitchtip-webhook
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?TELEGRAM_CHAT_ID is required}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      LOG_LEVEL: ${WEBHOOK_LOG_LEVEL:-info}
+    ports:
+      - "${WEBHOOK_PORT:-8088}:8080"
+    networks:
+      - glitchtip-net
+
+volumes:
+  postgres_data:
+    name: glitchtip_postgres_data
+  redis_data:
+    name: glitchtip_redis_data
+
+networks:
+  glitchtip-net:
+    name: glitchtip-net
+    driver: bridge

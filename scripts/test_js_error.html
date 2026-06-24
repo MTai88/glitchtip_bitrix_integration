@@ -1,0 +1,48 @@
+<!--
+  test_js_error.html
+  -----------------------------------------------------------------------------
+  Положить в корень Bitrix (или в любое место), открыть в браузере один раз.
+  Заменить YOUR_DSN_HERE на свой DSN, либо передать его через ?dsn=... в URL.
+-->
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>GlitchTip JS test</title>
+    <script src="https://browser.sentry-cdn.com/7.119.1/bundle.tracing.replay.min.js"
+            crossorigin="anonymous"></script>
+    <script>
+      // Берём DSN из URL ?dsn= либо из window.SENTRY_JS_DSN (если проставлен шаблоном)
+      var dsn = (new URLSearchParams(location.search)).get('dsn')
+             || window.SENTRY_JS_DSN
+             || prompt('Введи SENTRY DSN:');
+      if (dsn && typeof Sentry !== 'undefined') {
+        Sentry.init({
+          dsn: dsn,
+          environment: 'test-js',
+          release: 'js-test@1.0.0',
+          tags: { source: 'test-page' }
+        });
+        // 1. Исключение
+        Sentry.captureException(new Error('GlitchTip test from Bitrix JS — это тестовая ошибка. Если ты её видишь в GlitchTip — JS-агент работает.'));
+        // 2. Простое сообщение
+        Sentry.captureMessage('GlitchTip test message from Bitrix JS', 'info');
+        document.addEventListener('DOMContentLoaded', function () {
+          document.getElementById('result').innerHTML =
+            '<h2 style="color:green">OK</h2>' +
+            '<p>Два события отправлены в GlitchTip. Проверяй Issues.</p>' +
+            '<p>DSN: ' + dsn + '</p>';
+        });
+      } else {
+        document.addEventListener('DOMContentLoaded', function () {
+          document.getElementById('result').innerHTML =
+            '<h2 style="color:red">FAIL</h2><p>DSN не указан или Sentry SDK не загружен.</p>';
+        });
+      }
+    </script>
+</head>
+<body>
+    <h1>GlitchTip JS test</h1>
+    <div id="result">Loading...</div>
+</body>
+</html>

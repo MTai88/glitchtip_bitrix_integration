@@ -1,0 +1,21 @@
+{
+    "name": "local/glitchtip-sentry-bridge",
+    "description": "GlitchTip/Sentry bridge for Bitrix: PHP init + JS for templates.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.0",
+        "sentry/sentry": "^4.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Local\\GlitchTipBridge\\": "php_interface/"
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true,
+        "allow-plugins": {}
+    },
+    "minimum-stability": "stable"
+}

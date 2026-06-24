@@ -1,0 +1,87 @@
+<?php
+/**
+ * Snippet: GlitchTip/Sentry JS-агент для Bitrix-шаблона.
+ * -----------------------------------------------------------------------------
+ * Куда вставлять:
+ *   В шаблон сайта, например /bitrix/templates/<ваш_шаблон>/header.php,
+ *   сразу ПОСЛЕ <head> или ПОСЛЕ $APPLICATION->ShowHead().
+ *
+ * Как передать DSN:
+ *   1) Через env-переменную SENTRY_JS_DSN в Bitrix-окружении — рекомендуется.
+ *   2) Либо вручную подставить в массиве $arResult['SENTRY_JS_DSN'] в component_epilog.
+ *
+ * Что делает:
+ *   - подключает Sentry Browser SDK с CDN
+ *   - инициализирует с DSN
+ *   - прокидывает release/environment/release из php-стороны
+ *   - пробрасывает ID текущего Bitrix-пользователя как user-context
+ *   - сэмплирует 10% сессий, 100% сессий с ошибками (replays)
+ *   - фильтрует известный шум через beforeSend
+ *
+ * Если SENTRY_JS_DSN не задан — ничего не выводится, сайт работает как раньше.
+ */
+?>
+<?php
+$jsDsn     = (string)($_ENV['SENTRY_JS_DSN'] ?? getenv('SENTRY_JS_DSN') ?: '');
+$envName   = (string)($_ENV['SENTRY_ENVIRONMENT'] ?? getenv('SENTRY_ENVIRONMENT') ?: 'production');
+$release   = (string)($_ENV['SENTRY_RELEASE']     ?? getenv('SENTRY_RELEASE')     ?: '');
+$siteId    = defined('SITE_ID')    ? SITE_ID    : '';
+$langId    = defined('LANGUAGE_ID') ? LANGUAGE_ID : '';
+
+$userCtx = ['id' => null, 'login' => ''];
+if (isset($USER) && is_object($USER) && method_exists($USER, 'IsAuthorized') && $USER->IsAuthorized()) {
+    $userCtx['id']    = (int)$USER->GetID();
+    $userCtx['login'] = (string)$USER->GetLogin();
+}
+
+$jsDsnEsc     = htmlspecialcharsbx($jsDsn);
+$envEsc       = htmlspecialcharsbx($envName);
+$releaseEsc   = htmlspecialcharsbx($release);
+$siteIdEsc    = htmlspecialcharsbx($siteId);
+$langIdEsc    = htmlspecialcharsbx($langId);
+$userJsonEsc  = htmlspecialcharsbx(json_encode($userCtx, JSON_UNESCAPED_UNICODE));
+?>
+<?php if ($jsDsn !== ''): ?>
+<script src="https://browser.sentry-cdn.com/7.119.1/bundle.tracing.replay.min.js"
+        crossorigin="anonymous"></script>
+<script>
+(function () {
+  if (typeof Sentry === 'undefined') { return; }
+
+  Sentry.init({
+    dsn: <?= json_encode($jsDsn, JSON_UNESCAPED_SLASHES) ?>,
+    environment: <?= json_encode($envName) ?>,
+    release: <?= json_encode($release !== '' ? $release : null) ?>,
+    tracesSampleRate: 0.2,
+    replaysSessionSampleRate: 0.1,
+    replaysOnErrorSampleRate: 1.0,
+    beforeSend: function (event) {
+      // Игнорируем известный шум
+      if (event.exception && event.exception.values) {
+        for (var i = 0; i < event.exception.values.length; i++) {
+          var v = event.exception.values[i] || {};
+          if (typeof v.value === 'string') {
+            if (v.value.indexOf('Script error') === 0) { return null; }
+            if (v.value.indexOf('Object not found') !== -1) { return null; }
+            if (v.value.indexOf('CSRF') !== -1) { return null; }
+          }
+        }
+      }
+      return event;
+    }
+  });
+
+  // Контекст Bitrix-окружения
+  Sentry.setTags({
+    'bitrix.site_id':    <?= json_encode($siteId) ?>,
+    'bitrix.language_id':<?= json_encode($langId) ?>
+  });
+
+  // Контекст пользователя (если авторизован)
+  var userCtx = <?= $userJsonEsc ?>;
+  if (userCtx && userCtx.id) {
+    Sentry.setUser({ id: String(userCtx.id), username: userCtx.login || '' });
+  }
+})();
+</script>
+<?php endif; ?>
