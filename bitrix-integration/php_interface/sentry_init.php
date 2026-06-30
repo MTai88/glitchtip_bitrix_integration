@@ -109,7 +109,7 @@ $initOptions = [
     'error_types'          => E_ALL,
     'release'              => $release !== '' ? $release : null,
     'tags'                 => $defaultTags,
-    'in_app_excludes'      => [
+    'in_app_exclude'       => [
         // Эти пути — системные шумы Bitrix и PHP, не наш код
         '/bitrix/modules/',
         '/bitrix/components/',

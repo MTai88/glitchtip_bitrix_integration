@@ -74,7 +74,10 @@ final class Filter
         }
         $frames = $exc['stacktrace']['frames'] ?? [];
         foreach ($frames as $frame) {
-            $abs = (string)($frame['abs_path'] ?? '');
+            // Sentry 4.x: $frame — это \Sentry\Frame (объект), а не массив.
+            $abs = is_array($frame)
+                ? (string)($frame['abs_path'] ?? '')
+                : (string)$frame->getAbsoluteFilePath();
             if (str_contains($abs, "eval()'d code")) {
                 return true;
             }
