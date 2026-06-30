@@ -84,6 +84,7 @@ services:
       ALLOWED_HOSTS: "*"
       EMAIL_URL: ${EMAIL_URL:-}
       ENABLE_USER_REGISTRATION: ${ENABLE_USER_REGISTRATION:-true}
+      GLITCHTIP_ALLOW_PRIVATE_IPS: ${GLITCHTIP_ALLOW_PRIVATE_IPS:-false}
       # Нативные плагины (по умолчанию пусто, используем webhook-прокси)
       SENTRY_PLUGINS: ${SENTRY_PLUGINS:-}
       # GlitchTip шлёт webhook'и на этот URL изнутри docker-сети
