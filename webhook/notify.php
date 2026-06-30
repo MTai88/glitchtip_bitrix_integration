@@ -1,28 +1,39 @@
 <?php
 /**
- * Основная логика: парсинг payload от GlitchTip и отправка в Telegram.
+ * Логика: парсинг payload от GlitchTip и отправка в Telegram.
  *
- * GlitchTip (как и Sentry) при срабатывании alert'а шлёт webhook с payload
- * вроде:
- * {
- *   "action": "triggered" | "resolved",
- *   "actor":  {"type": "user", ...},
- *   "data": {
- *     "event": {
- *       "event_id": "...",
- *       "title": "ZeroDivisionError: division by zero",
- *       "message": "...",
- *       "url": "https://glitchtip.example.com/.../issues/123/",
- *       "level": "error",
- *       "environment": "production",
- *       "exception": { "values": [ { "type": "ZeroDivisionError", "value": "..." } ] },
- *       "tags": [...]
- *     },
- *     "triggered_rule": { "id": "...", "label": "..." }
- *   }
- * }
+ * Поддерживаемые форматы payload:
  *
- * Подробнее о формате: https://develop.sentry.dev/workflow/notifications/webhook/
+ * 1) Slack-compatible (default в GlitchTip: Settings → Project Alerts →
+ *    Recipient Type: "General Webhook"). Шлёт в формате:
+ *    {
+ *      "text": "...",
+ *      "attachments": [
+ *        {
+ *          "title": "ExceptionType: message",
+ *          "title_link": "https://glitchtip.example.com/.../issues/123/",
+ *          "text": "traceback...",
+ *          "color": "danger" | "warning" | "good" | "#hex",
+ *          "fields": [
+ *            {"title": "Project", "value": "...", "short": true},
+ *            {"title": "Environment", "value": "...", "short": true},
+ *            {"title": "Level", "value": "error", "short": true}
+ *          ],
+ *          "footer": "GlitchTip"
+ *        }
+ *      ]
+ *    }
+ *
+ * 2) Sentry-native webhook (если в alert использовался Sentry-формат).
+ *    {
+ *      "action": "triggered" | "resolved",
+ *      "data": {
+ *        "event": { "title": ..., "url": ..., "level": ..., "exception": {...} },
+ *        "triggered_rule": { "label": ..., "id": ... }
+ *      }
+ *    }
+ *
+ *    Спецификация: https://develop.sentry.dev/workflow/notifications/webhook/
  */
 
 declare(strict_types=1);
@@ -35,7 +46,7 @@ const TELEGRAM_TIMEOUT  = 10; // секунд
  */
 function handleGlitchTipAlert(array $payload, string $path): array
 {
-    // 1. Верификация секрета (если задан WEBHOOK_SECRET)
+    // 1. Верификация секрета
     $secretCheck = verifyWebhookSecret($payload);
     if ($secretCheck !== null) {
         logWebhook('warn', 'Webhook secret mismatch', ['path' => $path]);
@@ -46,7 +57,144 @@ function handleGlitchTipAlert(array $payload, string $path): array
         return ['ok' => false, 'error' => 'empty_payload'];
     }
 
-    // 2. Парсинг GlitchTip payload
+    // 2. Авто-определение формата
+    $ctx = isSlackFormat($payload)
+        ? parseSlackFormat($payload)
+        : parseSentryFormat($payload);
+
+    // 3. Дедупликация
+    if ($ctx['eventId'] !== '' && !shouldDeliver($ctx['eventId'], $ctx['action'])) {
+        logWebhook('info', 'Skipping duplicate notification', ['event_id' => $ctx['eventId']]);
+        return ['ok' => true, 'delivered' => false, 'reason' => 'duplicate'];
+    }
+
+    // 4. Форматирование и отправка
+    $text = formatTelegramMessage($ctx);
+
+    $tgResult = sendTelegramMessage($text);
+    if (!$tgResult['ok']) {
+        logWebhook('error', 'Telegram send failed', $tgResult);
+        return ['ok' => false, 'error' => 'telegram_failed', 'detail' => $tgResult];
+    }
+
+    logWebhook('info', 'Notification delivered', [
+        'event_id' => $ctx['eventId'],
+        'action'   => $ctx['action'],
+        'project'  => $ctx['project'],
+        'format'   => $ctx['format'],
+    ]);
+
+    return [
+        'ok'        => true,
+        'delivered' => true,
+        'telegram'  => $tgResult,
+        'format'    => $ctx['format'],
+    ];
+}
+
+/**
+ * Определяет, в каком формате пришёл payload.
+ */
+function isSlackFormat(array $payload): bool
+{
+    // Slack-format имеет ключи text+attachments на верхнем уровне
+    // и НЕ имеет Sentry-специфичных ключей action/data.event
+    if (isset($payload['attachments']) && is_array($payload['attachments'])) {
+        return true;
+    }
+    // Если есть data.event или action — это Sentry-format
+    if (isset($payload['data']['event']) || isset($payload['event'])) {
+        return false;
+    }
+    // Эвристика: есть 'text' и нет Sentry action — скорее всего Slack
+    return isset($payload['text']);
+}
+
+/**
+ * Парсит Slack-compatible payload.
+ */
+function parseSlackFormat(array $payload): array
+{
+    $ctx = [
+        'format'    => 'slack',
+        'action'    => 'triggered', // Slack-format не различает triggered/resolved
+        'title'     => '',
+        'level'     => '',
+        'env'       => '',
+        'project'   => '',
+        'rule'      => '',
+        'exType'    => '',
+        'exValue'   => '',
+        'url'       => '',
+        'eventId'   => '',
+        'isResolved'=> false,
+        'emoji'     => '❗',
+    ];
+
+    $ctx['title'] = (string)($payload['text'] ?? 'GlitchTip alert');
+    if ($ctx['title'] === '') {
+        $ctx['title'] = 'GlitchTip alert';
+    }
+
+    $att = $payload['attachments'][0] ?? [];
+    if (!is_array($att)) {
+        $att = [];
+    }
+
+    // title в attachment — обычно "ExceptionType: message"
+    if (!empty($att['title'])) {
+        $ctx['title'] = (string)$att['title'];
+    }
+    if (!empty($att['title_link'])) {
+        $ctx['url'] = (string)$att['title_link'];
+    }
+    if (!empty($att['text'])) {
+        $ctx['exValue'] = (string)$att['text'];
+    }
+    // Пытаемся вытащить тип исключения из заголовка вида "ZeroDivisionError: ..."
+    if (preg_match('/^([\w\\\\]+):\s*(.*)$/u', $ctx['title'], $m)) {
+        $ctx['exType']  = $m[1];
+        $ctx['exValue'] = $m[2] . ($ctx['exValue'] !== '' ? "\n\n" . $ctx['exValue'] : '');
+        $ctx['title']   = $ctx['exType'] . ': ' . $m[2];
+    }
+
+    // color: danger -> error, warning -> warning, good -> resolved/info
+    $color = (string)($att['color'] ?? '');
+    $ctx['level'] = match (strtolower($color)) {
+        'danger', 'error', '#d00000', '#d12c1f' => 'error',
+        'warning', 'warn', '#ffa000'            => 'warning',
+        'good', 'success', 'info', '#00a86b'    => 'info',
+        default                                 => '',
+    };
+    $ctx['isResolved'] = in_array(strtolower($color), ['good', 'success', 'info'], true)
+        && str_contains(strtolower((string)$att['title']), 'resolved');
+
+    // fields
+    foreach (($att['fields'] ?? []) as $field) {
+        if (!is_array($field)) continue;
+        $name  = strtolower((string)($field['title'] ?? ''));
+        $value = (string)($field['value'] ?? '');
+        if ($value === '') continue;
+        match (true) {
+            $name === 'project'                                              => $ctx['project'] = $value,
+            $name === 'environment', $name === 'env'                        => $ctx['env']     = $value,
+            $name === 'level', $name === 'severity'                         => $ctx['level']   = $value,
+            $name === 'rule', $name === 'alert'                             => $ctx['rule']    = $value,
+            str_contains($name, 'event') && str_contains($name, 'id')       => $ctx['eventId'] = $value,
+            default                                                         => null,
+        };
+    }
+
+    $ctx['emoji'] = levelToEmoji($ctx['level'] !== '' ? $ctx['level'] : ($ctx['isResolved'] ? 'info' : 'error'));
+
+    return $ctx;
+}
+
+/**
+ * Парсит Sentry-native payload.
+ */
+function parseSentryFormat(array $payload): array
+{
     $action   = (string)($payload['action'] ?? 'triggered');
     $event    = $payload['data']['event']     ?? $payload['event']     ?? [];
     $rule     = $payload['data']['triggered_rule'] ?? $payload['triggered_rule'] ?? [];
@@ -58,86 +206,48 @@ function handleGlitchTipAlert(array $payload, string $path): array
     $exType   = (string)($event['exception']['values'][0]['type']  ?? '');
     $exValue  = (string)($event['exception']['values'][0]['value'] ?? '');
     $project  = (string)($event['project']  ?? $payload['data']['issue']['project']['slug'] ?? 'unknown');
-    $culprit  = (string)($event['culprit']  ?? '');
     $ruleLbl  = (string)($rule['label']     ?? 'alert');
     $eventId  = (string)($event['event_id'] ?? '');
 
     $isResolved = ($action === 'resolved');
-    $emoji      = $isResolved ? '✅' : levelToEmoji($level);
-
-    $text = formatTelegramMessage([
-        'emoji'      => $emoji,
-        'isResolved' => $isResolved,
-        'title'      => $title,
-        'level'      => $level,
-        'env'        => $env,
-        'project'    => $project,
-        'rule'       => $ruleLbl,
-        'exType'     => $exType,
-        'exValue'    => $exValue,
-        'culprit'    => $culprit,
-        'url'        => $url,
-        'eventId'    => $eventId,
-    ]);
-
-    // 3. Дедупликация по event_id (опционально через файл)
-    if ($eventId !== '' && !shouldDeliver($eventId, $action)) {
-        logWebhook('info', 'Skipping duplicate notification', ['event_id' => $eventId]);
-        return ['ok' => true, 'delivered' => false, 'reason' => 'duplicate'];
-    }
-
-    // 4. Отправка
-    $tgResult = sendTelegramMessage($text);
-    if (!$tgResult['ok']) {
-        logWebhook('error', 'Telegram send failed', $tgResult);
-        return ['ok' => false, 'error' => 'telegram_failed', 'detail' => $tgResult];
-    }
-
-    logWebhook('info', 'Notification delivered', [
-        'event_id' => $eventId,
-        'action'   => $action,
-        'project'  => $project,
-    ]);
 
     return [
-        'ok'        => true,
-        'delivered' => true,
-        'telegram'  => $tgResult,
+        'format'    => 'sentry',
+        'action'    => $action,
+        'title'     => $title,
+        'level'     => $level,
+        'env'       => $env,
+        'project'   => $project,
+        'rule'      => $ruleLbl,
+        'exType'    => $exType,
+        'exValue'   => $exValue,
+        'url'       => $url,
+        'eventId'   => $eventId,
+        'isResolved'=> $isResolved,
+        'emoji'     => $isResolved ? '✅' : levelToEmoji($level),
     ];
 }
 
 /**
- * Проверка секрета. Возвращает null, если всё ок (или секрет не задан),
- * строку с описанием ошибки — если не ок.
- *
- * В GlitchTip секрет передаётся в payload.data.triggered_rule.label НЕ
- * приходит — он передаётся либо в URL ?secret=..., либо в HTTP-заголовке
- * X-GlitchTip-Secret / X-Sentry-Auth (зависит от версии). Считываем из
- * всех возможных мест.
+ * Проверка секрета. Возвращает null, если всё ок.
  */
 function verifyWebhookSecret(array $payload): ?string
 {
     $expected = (string)(getenv('WEBHOOK_SECRET') ?: '');
     if ($expected === '') {
-        return null; // секрет не задан — пропускаем всё
+        return null;
     }
 
-    // 1) В заголовке запроса
-    $hdrSecret = $_SERVER['HTTP_X_GLITCHTIP_SECRET']
+    $hdrSecret    = $_SERVER['HTTP_X_GLITCHTIP_SECRET']
         ?? $_SERVER['HTTP_X_WEBHOOK_SECRET']
         ?? $_SERVER['HTTP_X_SENTRY_AUTH']
         ?? '';
-
-    // 2) В query string
-    $querySecret = $_GET['secret'] ?? '';
-
-    // 3) В теле payload (поле secret_token)
-    $bodySecret = (string)($payload['secret_token']
+    $querySecret  = $_GET['secret'] ?? '';
+    $bodySecret   = (string)($payload['secret_token']
         ?? $payload['data']['triggered_rule']['secret']
         ?? '');
 
-    $candidates = array_filter([$hdrSecret, $querySecret, $bodySecret], 'strlen');
-    foreach ($candidates as $candidate) {
+    foreach (array_filter([$hdrSecret, $querySecret, $bodySecret], 'strlen') as $candidate) {
         if (hash_equals($expected, (string)$candidate)) {
             return null;
         }
@@ -147,8 +257,7 @@ function verifyWebhookSecret(array $payload): ?string
 }
 
 /**
- * Простая дедупликация по event_id через файловый кеш.
- * (Для прод-нагрузок замени на Redis — у нас всё в docker, можем подключить.)
+ * Простая дедупликация по event_id (TTL 60 сек).
  */
 function shouldDeliver(string $eventId, string $action): bool
 {
@@ -158,13 +267,12 @@ function shouldDeliver(string $eventId, string $action): bool
     }
     $key   = substr(hash('sha256', $eventId . '|' . $action), 0, 32);
     $file  = $cacheDir . '/' . $key;
-    $ttl   = 60; // секунд — повторный алерт в течение минуты игнорируем
+    $ttl   = 60;
 
     if (is_file($file) && (time() - filemtime($file)) < $ttl) {
         return false;
     }
     @touch($file);
-    // Чистим старые файлы, чтобы кеш не разрастался
     cleanCacheDir($cacheDir, $ttl * 10);
     return true;
 }
@@ -172,14 +280,10 @@ function shouldDeliver(string $eventId, string $action): bool
 function cleanCacheDir(string $dir, int $maxAge): void
 {
     $items = @scandir($dir);
-    if (!$items) {
-        return;
-    }
+    if (!$items) return;
     $now = time();
     foreach ($items as $item) {
-        if ($item === '.' || $item === '..') {
-            continue;
-        }
+        if ($item === '.' || $item === '..') continue;
         $path = $dir . '/' . $item;
         if (is_file($path) && ($now - filemtime($path)) > $maxAge) {
             @unlink($path);
@@ -198,29 +302,23 @@ function formatTelegramMessage(array $ctx): string
     $meta = [];
     if ($ctx['isResolved']) {
         $meta[] = 'resolved';
-    } else {
+    } elseif ($ctx['level'] !== '') {
         $meta[] = 'level: ' . escapeHtml($ctx['level']);
     }
-    if ($ctx['env'] !== '') {
-        $meta[] = 'env: ' . escapeHtml($ctx['env']);
-    }
-    if ($ctx['project'] !== '' && $ctx['project'] !== 'unknown') {
-        $meta[] = 'project: ' . escapeHtml($ctx['project']);
-    }
-    if ($ctx['rule'] !== '') {
-        $meta[] = 'rule: ' . escapeHtml($ctx['rule']);
-    }
+    if ($ctx['env']     !== '') $meta[] = 'env: '    . escapeHtml($ctx['env']);
+    if ($ctx['project'] !== '' && $ctx['project'] !== 'unknown') $meta[] = 'project: ' . escapeHtml($ctx['project']);
+    if ($ctx['rule']    !== '') $meta[] = 'rule: '   . escapeHtml($ctx['rule']);
     if ($meta) {
         $lines[] = '<i>' . implode(' · ', $meta) . '</i>';
     }
 
     if ($ctx['exType'] !== '' || $ctx['exValue'] !== '') {
         $lines[] = '';
-        $lines[] = '<pre>' . escapeHtml(trim($ctx['exType'] . ($ctx['exType'] && $ctx['exValue'] ? ': ' : '') . $ctx['exValue'])) . '</pre>';
-    }
-
-    if ($ctx['culprit'] !== '') {
-        $lines[] = 'at <code>' . escapeHtml($ctx['culprit']) . '</code>';
+        $lines[] = '<pre>' . escapeHtml(trim(
+            ($ctx['exType'] !== '' ? $ctx['exType'] : '')
+            . ($ctx['exType'] !== '' && $ctx['exValue'] !== '' ? ': ' : '')
+            . $ctx['exValue']
+        )) . '</pre>';
     }
 
     if ($ctx['url'] !== '') {
@@ -229,12 +327,9 @@ function formatTelegramMessage(array $ctx): string
     }
 
     $text = implode("\n", $lines);
-
-    // Telegram лимит 4096 символов на сообщение
     if (mb_strlen($text, 'UTF-8') > 4000) {
         $text = mb_substr($text, 0, 3990, 'UTF-8') . "\n…(truncated)";
     }
-
     return $text;
 }
 
@@ -246,17 +341,17 @@ function escapeHtml(string $s): string
 function levelToEmoji(string $level): string
 {
     return match (strtolower($level)) {
-        'fatal'  => '🔥',
-        'error'  => '🛑',
-        'warning' => '⚠️',
-        'info'   => 'ℹ️',
-        'debug'  => '🐞',
-        default  => '❗',
+        'fatal'    => '🔥',
+        'error'    => '🛑',
+        'warning'  => '⚠️',
+        'info'     => 'ℹ️',
+        'debug'    => '🐞',
+        default    => '❗',
     };
 }
 
 /**
- * Отправка сообщения в Telegram Bot API.
+ * Отправка в Telegram Bot API.
  */
 function sendTelegramMessage(string $text): array
 {
@@ -269,9 +364,9 @@ function sendTelegramMessage(string $text): array
 
     $url     = sprintf('%s/bot%s/sendMessage', TELEGRAM_API_BASE, $token);
     $payload = [
-        'chat_id'    => $chatId,
-        'text'       => $text,
-        'parse_mode' => 'HTML',
+        'chat_id'                  => $chatId,
+        'text'                     => $text,
+        'parse_mode'               => 'HTML',
         'disable_web_page_preview' => true,
     ];
 
@@ -293,42 +388,23 @@ function sendTelegramMessage(string $text): array
     curl_close($ch);
 
     if ($errno !== 0) {
-        return [
-            'ok'    => false,
-            'error' => 'curl_error',
-            'errno' => $errno,
-            'detail'=> $error,
-        ];
+        return ['ok' => false, 'error' => 'curl_error', 'errno' => $errno, 'detail' => $error];
     }
 
     $decoded = json_decode((string)$response, true);
     if (!is_array($decoded)) {
-        return [
-            'ok'    => false,
-            'error' => 'invalid_response',
-            'http'  => $status,
-            'raw'   => substr((string)$response, 0, 200),
-        ];
+        return ['ok' => false, 'error' => 'invalid_response', 'http' => $status, 'raw' => substr((string)$response, 0, 200)];
     }
 
     if (!($decoded['ok'] ?? false)) {
-        return [
-            'ok'    => false,
-            'error' => 'telegram_rejected',
-            'http'  => $status,
-            'detail'=> $decoded,
-        ];
+        return ['ok' => false, 'error' => 'telegram_rejected', 'http' => $status, 'detail' => $decoded];
     }
 
-    return [
-        'ok'        => true,
-        'http'      => $status,
-        'message_id'=> $decoded['result']['message_id'] ?? null,
-    ];
+    return ['ok' => true, 'http' => $status, 'message_id' => $decoded['result']['message_id'] ?? null];
 }
 
 /**
- * Тестовая отправка — для отладки через GET /test.
+ * Тестовая отправка.
  */
 function sendTelegramTest(): array
 {
@@ -339,21 +415,25 @@ function sendTelegramTest(): array
           . "• TELEGRAM_CHAT_ID корректный\n"
           . "• бот добавлен в чат\n\n"
           . "<i>Время сервера: " . gmdate('c') . "</i>";
-
     return sendTelegramMessage($text);
 }
 
 /**
  * Логгер — пишет в stderr (docker logs).
+ * Используем php://stderr чтобы работало и в CLI, и в PHP built-in dev-server
+ * (где константа STDERR не определена).
  */
 function logWebhook(string $level, string $message, array $context = []): void
 {
-    $ts    = gmdate('Y-m-d\TH:i:s\Z');
     $entry = json_encode([
-        'ts'      => $ts,
+        'ts'      => gmdate('Y-m-d\TH:i:s\Z'),
         'level'   => $level,
         'msg'     => $message,
         'context' => $context,
     ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    fwrite(STDERR, $entry . "\n");
+    $stderr = fopen('php://stderr', 'w');
+    if ($stderr !== false) {
+        fwrite($stderr, $entry . "\n");
+        fclose($stderr);
+    }
 }
