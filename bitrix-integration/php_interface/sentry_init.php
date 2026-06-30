@@ -131,6 +131,30 @@ if ($useFilter) {
 \Sentry\init($initOptions);
 
 // -----------------------------------------------------------------------------
+// 5a. Регистрация обработчиков ошибок PHP.
+//
+// По умолчанию \Sentry\init() только создаёт клиент — handlers
+// не ставятся. Чтобы Sentry ловил PHP-ошибки И фаталы, нужно явно
+// вызвать:
+//
+//   - registerOnceErrorHandler()       E_NOTICE/WARNING/DEPRECATED через set_error_handler
+//   - registerOnceFatalErrorHandler()  E_ERROR/PARSE/CORE/COMPILE через register_shutdown_function
+//   - registerOnceExceptionHandler()  необработанные Throwable через set_exception_handler
+//
+// Все три "Once"-метода идемпотентны — повторные вызовы no-op.
+// -----------------------------------------------------------------------------
+if (\class_exists(\Sentry\ErrorHandler::class, false) === false
+    && \interface_exists(\Sentry\ExceptionMechanism::class, false)
+) {
+    // сверяемся, что класс SDK подгружен через composer autoload
+}
+if (\class_exists(\Sentry\ErrorHandler::class)) {
+    \Sentry\ErrorHandler::registerOnceErrorHandler();
+    \Sentry\ErrorHandler::registerOnceFatalErrorHandler();
+    \Sentry\ErrorHandler::registerOnceExceptionHandler();
+}
+
+// -----------------------------------------------------------------------------
 // 6. Контекст пользователя Bitrix (после авторизации на любом хите).
 //    Делается лениво, чтобы не ломать хит, если $USER ещё не инициализирован.
 // -----------------------------------------------------------------------------
