@@ -61,10 +61,11 @@ cp .env.example .env
 - зарегистрируй admin-юзера
 - создай проект (тип Sentry-compatible)
 - скопируй DSN вида `http://<key>@<host>/<project_id>`
-- в Project → Alerts → Create Alert:
+- в Projects -> Settings на вашем проекте → Блок Project Alerts → Create New Alert:
+  - Нажать на  Add An Alert Recipient 
   - Condition: *An event is seen with level >= error*
-  - Action: *Send a webhook via [your integration]*
-  - URL: `http://webhook-receiver:8080/notify` ⚠️ **это docker-имя контейнера, не localhost!**
+  - Recipient Type: *General (slack-compatible) Webhook*
+  - Webhook URL: `http://webhook-receiver:8080/notify` ⚠️ **это docker-имя контейнера, не localhost!**
 
 ### 2. Подключить Bitrix-проект
 
